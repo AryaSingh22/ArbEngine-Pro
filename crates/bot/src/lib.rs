@@ -327,6 +327,10 @@ impl BotState {
 
     /// Check if a flash loan is viable and return the quote if so
     async fn check_flash_loan(&self, opp: &solana_arb_core::ArbitrageOpportunity, size: Decimal) -> Option<solana_arb_flash_loans::FlashLoanQuote> {
+        // The fee percentage below divides by size
+        if size <= Decimal::ZERO {
+            return None;
+        }
         if let Some(mint) = resolve_mint(&opp.pair.base) {
             // Assume borrowing base asset
             match self.flash_loan_provider.get_quote(mint, size) {

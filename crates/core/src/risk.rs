@@ -120,13 +120,35 @@ impl RiskManager {
             }
         }
 
-        // Check position size limit
-        if size > self.config.max_position_size {
-            return TradeDecision::Reduced {
-                new_size: self.config.max_position_size,
-                reason: "Size reduced to max position limit".to_string(),
+        if size <= Decimal::ZERO {
+            return TradeDecision::Rejected {
+                reason: "Trade size must be positive".to_string(),
             };
         }
+
+        // The daily loss limit holds until reset_daily(), not just until the
+        // circuit breaker's timeout runs out.
+        if self.daily_pnl() <= -self.config.max_daily_loss {
+            let reason = "Daily loss limit reached".to_string();
+            if let Some(bus) = &self.event_bus {
+                 bus.publish(TradingEvent::TradeRejected {
+                     id: "pre-check".to_string(),
+                     reason: reason.clone(),
+                 });
+            }
+            return TradeDecision::Rejected { reason };
+        }
+
+        // Check position size limit: clamp first, then still apply the
+        // exposure limit to the clamped size.
+        let (size, reduced_reason) = if size > self.config.max_position_size {
+            (
+                self.config.max_position_size,
+                Some("Size reduced to max position limit".to_string()),
+            )
+        } else {
+            (size, None)
+        };
 
         // Check total exposure
         let current_exposure: Decimal = self.positions.values().sum();
@@ -146,6 +168,10 @@ impl RiskManager {
                 new_size: available,
                 reason: "Size reduced due to exposure limit".to_string(),
             };
+        }
+
+        if let Some(reason) = reduced_reason {
+            return TradeDecision::Reduced { new_size: size, reason };
         }
 
         TradeDecision::Approved { size }
@@ -186,9 +212,11 @@ impl RiskManager {
         let calculated = base_size * profit_factor;
 
         // Don't exceed liquidity
+        // Never a negative size: no expected profit or no liquidity means no trade
         calculated
             .min(available_liquidity)
             .min(self.config.max_position_size)
+            .max(Decimal::ZERO)
     }
 
     /// Record a trade outcome
@@ -339,6 +367,82 @@ mod tests {
 
         let decision = manager.can_trade("SOL/USDC", Decimal::from(100)).await;
         assert!(matches!(decision, TradeDecision::Rejected { .. }));
+    }
+
+    #[tokio::test]
+    async fn test_oversized_trade_still_respects_exposure_limit() {
+        let mut manager = RiskManager::default(); // max 1000 per trade, 5000 total
+        manager.update_position("RAY/USDC", Decimal::from(4800));
+
+        let decision = manager.can_trade("SOL/USDC", Decimal::from(5000)).await;
+        match decision {
+            TradeDecision::Reduced { new_size, .. } => assert_eq!(new_size, Decimal::from(200)),
+            other => panic!("expected Reduced to 200, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_oversized_trade_rejected_when_exposure_full() {
+        let mut manager = RiskManager::default();
+        manager.update_position("RAY/USDC", Decimal::from(5000));
+
+        let decision = manager.can_trade("SOL/USDC", Decimal::from(5000)).await;
+        assert!(matches!(decision, TradeDecision::Rejected { .. }), "got {:?}", decision);
+    }
+
+    #[tokio::test]
+    async fn test_oversized_trade_reduced_to_position_limit() {
+        let manager = RiskManager::default();
+        let decision = manager.can_trade("SOL/USDC", Decimal::from(5000)).await;
+        match decision {
+            TradeDecision::Reduced { new_size, .. } => assert_eq!(new_size, Decimal::from(1000)),
+            other => panic!("expected Reduced to 1000, got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_non_positive_size_rejected() {
+        let manager = RiskManager::default();
+        for size in [Decimal::ZERO, Decimal::from(-10)] {
+            let decision = manager.can_trade("SOL/USDC", size).await;
+            assert!(matches!(decision, TradeDecision::Rejected { .. }), "size {} got {:?}", size, decision);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_daily_loss_limit_holds_after_breaker_cools_down() {
+        let config = RiskConfig {
+            max_daily_loss: Decimal::from(50),
+            loss_cooldown_seconds: 0,
+            ..Default::default()
+        };
+        let mut manager = RiskManager::new(config);
+        // A loss from earlier today: past its cooldown, and the breaker is closed
+        manager.daily_trades.push(TradeOutcome {
+            timestamp: Utc::now() - Duration::hours(2),
+            pair: "SOL/USDC".to_string(),
+            profit_loss: Decimal::from(-60),
+            was_successful: false,
+        });
+        assert!(!manager.is_paused().await);
+
+        let decision = manager.can_trade("SOL/USDC", Decimal::from(100)).await;
+        assert!(matches!(decision, TradeDecision::Rejected { .. }), "got {:?}", decision);
+
+        manager.reset_daily().await;
+        let decision = manager.can_trade("SOL/USDC", Decimal::from(100)).await;
+        assert!(matches!(decision, TradeDecision::Approved { .. }), "got {:?}", decision);
+    }
+
+    #[test]
+    fn test_position_size_never_negative() {
+        let manager = RiskManager::default();
+        let size = manager.calculate_position_size("SOL/USDC", Decimal::from(-1), Decimal::from(10000));
+        assert_eq!(size, Decimal::ZERO);
+        let size = manager.calculate_position_size("SOL/USDC", Decimal::ONE, Decimal::from(-5));
+        assert_eq!(size, Decimal::ZERO);
+        let size = manager.calculate_position_size("SOL/USDC", Decimal::ONE, Decimal::from(10000));
+        assert_eq!(size, Decimal::from(500)); // 1% profit against a 2% target -> half of 1000
     }
 
     #[test]
