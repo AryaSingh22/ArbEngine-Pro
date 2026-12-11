@@ -42,7 +42,7 @@ impl ArbitrageDetector {
         let mut opportunities = Vec::new();
 
         // Get all prices for this pair from different DEXs
-        let prices: Vec<_> = [DexType::Raydium, DexType::Orca, DexType::Jupiter]
+        let prices: Vec<_> = DexType::all()
             .iter()
             .filter_map(|dex| self.price_cache.get(&(pair.clone(), *dex)))
             .collect();
@@ -248,5 +248,51 @@ mod tests {
         assert_eq!(best.buy_dex, DexType::Raydium);
         assert_eq!(best.sell_dex, DexType::Orca);
         assert!(best.net_profit_pct > Decimal::ZERO);
+    }
+
+    #[test]
+    fn test_compares_every_supported_dex() {
+        let config = ArbitrageConfig {
+            min_profit_threshold: Decimal::new(1, 2), // 0.1%
+            ..Default::default()
+        };
+        let mut detector = ArbitrageDetector::new(config);
+        let pair = TokenPair::new("SOL", "USDC");
+
+        // Only Phoenix and Meteora quote this pair, with a clear gap
+        detector.update_price(create_test_price(DexType::Phoenix, pair.clone(), 99.90, 100.00));
+        detector.update_price(create_test_price(DexType::Meteora, pair.clone(), 101.50, 101.60));
+
+        let opportunities = detector.find_opportunities(&pair);
+        assert!(!opportunities.is_empty(), "Phoenix/Meteora prices were ignored");
+        assert_eq!(opportunities[0].buy_dex, DexType::Phoenix);
+        assert_eq!(opportunities[0].sell_dex, DexType::Meteora);
+    }
+
+    #[test]
+    fn test_zero_prices_and_no_gap_give_nothing() {
+        let mut detector = ArbitrageDetector::default();
+        let pair = TokenPair::new("SOL", "USDC");
+        detector.update_price(create_test_price(DexType::Raydium, pair.clone(), 0.0, 0.0));
+        detector.update_price(create_test_price(DexType::Orca, pair.clone(), 101.0, 101.1));
+        assert!(detector.find_opportunities(&pair).is_empty());
+
+        detector.update_price(create_test_price(DexType::Raydium, pair.clone(), 100.0, 100.1));
+        detector.update_price(create_test_price(DexType::Orca, pair.clone(), 100.0, 100.1));
+        assert!(detector.find_opportunities(&pair).is_empty());
+    }
+
+    #[test]
+    fn test_clear_stale_prices() {
+        let mut detector = ArbitrageDetector::default();
+        let pair = TokenPair::new("SOL", "USDC");
+        let mut old = create_test_price(DexType::Raydium, pair.clone(), 100.0, 100.1);
+        old.timestamp = Utc::now() - chrono::Duration::seconds(120);
+        detector.update_price(old);
+        detector.update_price(create_test_price(DexType::Orca, pair.clone(), 100.0, 100.1));
+
+        detector.clear_stale_prices(60);
+        assert_eq!(detector.get_prices().len(), 1);
+        assert!(detector.get_prices().contains_key(&(pair, DexType::Orca)));
     }
 }
