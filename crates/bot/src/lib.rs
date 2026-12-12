@@ -876,6 +876,16 @@ fn validate_dex_coverage(prices: &[solana_arb_core::PriceData], pairs: &[TokenPa
     }
 }
 
+// Only a successful simulation earns the estimated profit in dry-run history.
+fn simulation_outcome(result: Result<TradeResult>, estimate: Decimal) -> (Decimal, Option<String>) {
+    let reason = match result {
+        Ok(trade) if trade.success => return (estimate, None),
+        Ok(trade) => trade.error.unwrap_or_else(|| "Simulation failed".to_owned()),
+        Err(err) => err.to_string(),
+    };
+    (Decimal::ZERO, Some(reason))
+}
+
 /// Executes a detected arbitrage opportunity.
 ///
 /// This function handles:
@@ -928,33 +938,31 @@ async fn execute_trade(state: &Arc<RwLock<BotState>>, opp: &solana_arb_core::Arb
             pair_symbol, opp.buy_dex, opp.sell_dex, size, opp.net_profit_pct
         );
 
-        // Fetch quote simulation (optional)
-        {
+        let result = {
             let state_read = state.read().await;
-            if let Err(e) = state_read
+            state_read
                 .executor
                 .execute(&state_read.wallet, opp, size, false, &rpc_url, None)
                 .await
-            {
-                warn!("Simulation execution failed: {}", e);
-            }
+        };
+        let estimate = size * opp.net_profit_pct / Decimal::from(100);
+        let (profit_loss, failure) = simulation_outcome(result, estimate);
+        let success = failure.is_none();
+        if let Some(reason) = &failure {
+            warn!("Simulation failed: {}", reason);
         }
-
-        // Record simulation history
         {
             let state_read = state.read().await;
-            let est_profit = (size * opp.net_profit_pct) / Decimal::from(100);
-            state_read
-                .history_recorder
-                .record_trade(opp, size, est_profit, true, None, None, true);
+            state_read.history_recorder.record_trade(
+                opp, size, profit_loss, success, None, failure, true,
+            );
         }
 
-        // Simulate successful outcome
         let outcome = TradeOutcome {
             timestamp: Utc::now(),
             pair: pair_symbol,
-            profit_loss: size * opp.net_profit_pct / Decimal::from(100),
-            was_successful: true,
+            profit_loss,
+            was_successful: success,
         };
 
         let mut state = state.write().await;
@@ -1256,5 +1264,38 @@ fn resolve_mint(symbol: &str) -> Option<Pubkey> {
         "ORCA" => Pubkey::from_str(ORCA_MINT).ok(),
         "JUP" => None, // JUP mint not in constants yet, can add later or ignore
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod simulation_tests {
+    use super::*;
+
+    #[test]
+    fn only_successful_simulations_credit_estimated_profit() {
+        let estimate = Decimal::from(12);
+        let trade = |success| TradeResult {
+            opportunity_id: Default::default(),
+            signature: None,
+            success,
+            actual_profit: Decimal::ZERO,
+            executed_at: Utc::now(),
+            error: None,
+        };
+        assert_eq!(simulation_outcome(Ok(trade(true)), estimate), (estimate, None));
+        assert_eq!(
+            simulation_outcome(Ok(trade(false)), estimate),
+            (Decimal::ZERO, Some("Simulation failed".to_owned()))
+        );
+        let mut rejected = trade(false);
+        rejected.error = Some("quote rejected".to_owned());
+        assert_eq!(
+            simulation_outcome(Ok(rejected), estimate),
+            (Decimal::ZERO, Some("quote rejected".to_owned()))
+        );
+        assert_eq!(
+            simulation_outcome(Err(anyhow::anyhow!("timeout")), estimate),
+            (Decimal::ZERO, Some("timeout".to_owned()))
+        );
     }
 }
